@@ -167,17 +167,16 @@ class AccountManager:
             from Myra.userbot.handlers import register_userbot_handlers
             await register_userbot_handlers(client, account_id)
 
-            # Warm up in-memory peer cache so updates & reactions work for all groups
-            async def _warmup_dialogs(cl: Client, aid: str):
-                try:
-                    count = 0
-                    async for _ in cl.get_dialogs(limit=50):
-                        count += 1
-                    LOGGER.debug(f"🔄 Userbot ({aid}) warmed {count} dialog(s)")
-                except Exception as exc:
-                    LOGGER.debug(f"Dialog warmup skipped for {aid}: {exc}")
-
-            asyncio.create_task(_warmup_dialogs(client, account_id))
+            # Warm up Telegram's in-memory peer cache BEFORE logging success.
+            # Without this, Pyrogram (in_memory=True) may miss updates for groups
+            # it has not fetched yet, so reactions won't fire for those chats.
+            try:
+                count = 0
+                async for _ in client.get_dialogs():
+                    count += 1
+                LOGGER.info(f"🔄 Userbot ({account_id}) peer cache warmed: {count} dialog(s)")
+            except Exception as exc:
+                LOGGER.warning(f"⚠️ Userbot ({account_id}) dialog warmup failed: {exc}")
 
             LOGGER.info(f"✅ Userbot {ub_accounts[account_id]['name']} ({account_id}) connected! (action_mode={action_mode}, group_mode={group_mode})")
 

@@ -409,15 +409,6 @@ async def register_userbot_handlers(client: Client, account_id: str):
         my_id = account["telegram_id"]
         my_username = account.get("username", "")
 
-        # Auto-sync newly joined groups (via addlist / invite link) without manual restart
-        try:
-            from Myra.services.broadcast import invalidate_dialog_cache, is_chat_cached
-            if not is_chat_cached(account_id, message.chat.id):
-                invalidate_dialog_cache(account_id)
-                _chat_reactions_cache.pop((account_id, message.chat.id), None)
-        except Exception:
-            pass
-
         # ── ACTION MODE: react on every non-self group message immediately ─
         sender = getattr(message, "from_user", None)
         sender_id = getattr(sender, "id", None)
@@ -432,7 +423,7 @@ async def register_userbot_handlers(client: Client, account_id: str):
             if msg_date is not None:
                 try:
                     ts = msg_date.timestamp() if hasattr(msg_date, "timestamp") else float(msg_date)
-                    if (time.time() - ts) > 120.0:  # Allow up to 2 mins for normal delivery lag, skip only old boot history
+                    if (time.time() - ts) > 120.0:
                         is_fresh = False
                 except Exception:
                     pass
