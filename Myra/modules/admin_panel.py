@@ -154,6 +154,9 @@ async def _main_panel() -> tuple[str, InlineKeyboardMarkup]:
             InlineKeyboardButton(f"Clones ({clones})", callback_data="ad_clones"),
         ],
         [
+            InlineKeyboardButton("⚡ Reaction Manager", callback_data="rm_main"),
+        ],
+        [
             InlineKeyboardButton("Broadcast", callback_data="ad_bc"),
             InlineKeyboardButton("AutoChat", callback_data="ad_ac"),
         ],

@@ -212,6 +212,9 @@ async def _build_main_dashboard(viewer_id: int) -> tuple[str, InlineKeyboardMark
             InlineKeyboardButton("All: Tag Only", callback_data="ub_all_gmode:mention"),
         ])
         keyboard_rows.append([
+            InlineKeyboardButton("⚡ Reaction Manager", callback_data="rm_main"),
+        ])
+        keyboard_rows.append([
             InlineKeyboardButton("All Settings (Bulk)", callback_data="ub_all_panel"),
             InlineKeyboardButton("Add Userbot", callback_data="ub_add"),
         ])
@@ -305,6 +308,9 @@ async def _build_main_dashboard(viewer_id: int) -> tuple[str, InlineKeyboardMark
         keyboard_rows.append([
             InlineKeyboardButton("All: Group All Msgs", callback_data="ub_all_gmode:all"),
             InlineKeyboardButton("All: Tag Only", callback_data="ub_all_gmode:mention"),
+        ])
+        keyboard_rows.append([
+            InlineKeyboardButton("⚡ Reaction Manager", callback_data="rm_main"),
         ])
         keyboard_rows.append([
             InlineKeyboardButton("All Settings (Bulk)", callback_data="ub_all_panel"),

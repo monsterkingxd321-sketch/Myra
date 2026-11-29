@@ -58,6 +58,10 @@ class AccountManager:
         account keeps its own scope, which decides whose panels may manage it
         and which settings / groups it uses.
         """
+        from Myra.database import reactions as reaction_db
+        await reaction_db.load_state()
+        asyncio.create_task(reaction_db._periodic_stats_flusher())
+
         accounts_list = await get_all_served_accounts()
         LOGGER.info(f"Loading {len(accounts_list)} userbot account(s)...")
 

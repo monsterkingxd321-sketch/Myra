@@ -7,20 +7,23 @@ from pyrogram import Client, filters, enums
 from pyrogram.handlers import MessageHandler
 from pyrogram.types import Message
 
+from collections import deque
 from Myra.userbot.chatbot_engine import get_chatbot_response, clean_word
 from Myra.ai import cleaner
 from Myra.ai.humanizer import respond_like_human, should_reply
 from Myra.ai.audience import is_real_user, own_account_ids
-from Myra.database import training, settings
+from Myra.database import training, settings, reactions as reaction_db
 from Myra.database.scope import current_scope, reset_scope, set_scope
 from Myra.userbot.storage import accounts as ub_accounts
 from Myra import mongo, config, LOGGER
 
 # ── Per-userbot sequential reaction queues ──────────────────────────────────
 # Each userbot ID gets ONE asyncio.Queue + ONE long-running worker coroutine.
-# Worker fires reactions one-by-one with a ~1s gap so Telegram never flood-waits.
+# Worker fires reactions one-by-one with a safe gap so Telegram never flood-waits.
 _account_reaction_queues: dict[str, asyncio.Queue] = {}
 _account_reaction_workers: dict[str, asyncio.Task] = {}
+_reacted_keys: deque = deque(maxlen=5000)
+_reacted_set: set[tuple[str, int, int]] = set()
 
 # Reaction candidates (safe positive emojis only)
 _POSITIVE_REACTIONS = ["❤️", "👍", "🔥", "🥰", "👏", "🤩", "🎉", "😁", "💯", "👌"]
@@ -78,63 +81,108 @@ async def _fetch_allowed_reactions(client: Client, chat_id: int, account_id: str
     return allowed
 
 
-async def _send_one_reaction(client: Client, chat_id: int, msg_id: int, account_id: str):
-    """Send a single reaction with full error handling."""
+async def _send_one_reaction(client: Client, chat_id: int, msg_id: int, account_id: str, forced_emoji: str = None) -> bool:
+    """Send a single reaction with full error handling and stats tracking."""
     ckey = (account_id, chat_id)
     now = time.time()
+    cfg = reaction_db.get_settings_sync()
+
+    # Duplicate protection
+    dkey = (account_id, chat_id, msg_id)
+    if not forced_emoji and cfg.get("duplicate_protection", True) and dkey in _reacted_set:
+        reaction_db.record_stat("skipped", account_id, chat_id, reason="duplicate")
+        return False
+
     cached = _chat_reaction_cache.get(ckey)
     if cached and (now - cached[0]) < 300:
         pool = cached[1]
         if not pool:
-            LOGGER.debug(f"🚫 ({account_id}) reactions disabled in {chat_id}")
-            return
+            reaction_db.record_stat("skipped", account_id, chat_id, reason="disabled")
+            return False
     else:
-        pool = list(_SAFE_REACTIONS)
+        pool = reaction_db.get_emojis_for_target_sync(account_id, chat_id) or list(_SAFE_REACTIONS)
 
-    emoji = random.choice(pool)
-    candidates = [emoji] + [e for e in _SAFE_REACTIONS if e != emoji]
+    if forced_emoji:
+        candidates = [forced_emoji]
+    else:
+        preferred = reaction_db.get_emojis_for_target_sync(account_id, chat_id) or list(_SAFE_REACTIONS)
+        valid_pool = [e for e in preferred if e in pool] if (cached and pool) else preferred
+        if not valid_pool:
+            valid_pool = pool
+        emoji = random.choice(valid_pool)
+        candidates = [emoji] + [e for e in _SAFE_REACTIONS if e != emoji]
+
     for candidate in candidates:
         try:
             await client.send_reaction(chat_id, msg_id, candidate)
+            if len(_reacted_keys) == _reacted_keys.maxlen:
+                old = _reacted_keys.popleft()
+                _reacted_set.discard(old)
+            _reacted_keys.append(dkey)
+            _reacted_set.add(dkey)
+            reaction_db.record_stat("success", account_id, chat_id, emoji=candidate)
             LOGGER.info(f"✨ ({account_id}) reacted {candidate} in {chat_id}:{msg_id}")
-            return
+            return True
         except Exception as exc:
             name = type(exc).__name__.lower()
             err = str(exc).lower()
             if "flood" in name or "peerflood" in name:
                 wait = float(getattr(exc, "value", 60) or 60)
                 _flood_until[account_id] = time.time() + min(wait, 300)
+                reaction_db.record_stat("failed", account_id, chat_id, reason=f"FloodWait {wait:.0f}s")
                 LOGGER.warning(f"⏳ ({account_id}) FloodWait {wait:.0f}s in {chat_id}")
-                return
+                return False
             if any(k in name or k in err for k in ("reactions_disabled", "chatwriteforbidden", "rightforbidden", "userbanned", "channelprivate")):
                 _chat_reaction_cache[ckey] = (time.time(), [])
+                reaction_db.record_stat("skipped", account_id, chat_id, reason="restricted")
                 LOGGER.info(f"🚫 ({account_id}) reactions not allowed in {chat_id}")
-                return
+                return False
             if any(k in name or k in err for k in ("reactioninvalid", "reaction_invalid")):
-                # Fetch allowed and retry once
                 allowed = await _fetch_allowed_reactions(client, chat_id, account_id)
                 for alt in allowed:
                     if alt != candidate:
                         try:
                             await client.send_reaction(chat_id, msg_id, alt)
+                            reaction_db.record_stat("success", account_id, chat_id, emoji=alt)
                             LOGGER.info(f"✨ ({account_id}) reacted {alt} (fallback) in {chat_id}:{msg_id}")
-                            return
+                            return True
                         except Exception:
                             continue
-                LOGGER.debug(f"({account_id}) ReactionInvalid: no valid emoji for {chat_id}")
-                return
+                reaction_db.record_stat("skipped", account_id, chat_id, reason="invalid_emoji")
+                return False
             if any(k in name or k in err for k in ("peeridinvalid", "peer_id_invalid", "channelinvalid", "channel_invalid")):
                 try:
                     async for _ in client.get_dialogs(limit=100):
                         pass
                     await client.send_reaction(chat_id, msg_id, candidate)
+                    reaction_db.record_stat("success", account_id, chat_id, emoji=candidate)
                     LOGGER.info(f"✨ ({account_id}) reacted {candidate} in {chat_id}:{msg_id} (after peer sync)")
-                    return
+                    return True
                 except Exception as e2:
+                    reaction_db.record_stat("failed", account_id, chat_id, reason=str(e2)[:60])
                     LOGGER.warning(f"({account_id}) peer sync reaction failed in {chat_id}: {e2}")
-                    return
+                    return False
+            reaction_db.record_stat("failed", account_id, chat_id, reason=str(exc)[:60])
             LOGGER.warning(f"⚠️ ({account_id}) reaction failed {candidate} in {chat_id}: {exc}")
-            return  # don't retry unknown errors
+            return False
+    return False
+
+
+async def manual_react_all(chat_id: int, msg_id: int, emoji: str = None) -> tuple[int, int]:
+    """Mode A: Trigger all connected userbots to react to a specific message."""
+    success = 0
+    total = 0
+    for aid, acc in list(ub_accounts.items()):
+        client = acc.get("client")
+        if client is None or acc.get("status") != "CONNECTED":
+            continue
+        total += 1
+        try:
+            if await _send_one_reaction(client, chat_id, msg_id, aid, forced_emoji=emoji):
+                success += 1
+        except Exception:
+            pass
+    return success, total
 
 
 async def _reaction_worker(account_id: str):
@@ -148,14 +196,14 @@ async def _reaction_worker(account_id: str):
                 LOGGER.info(f"🛑 Reaction worker stopped for {account_id}")
                 break
             client, chat_id, msg_id = item
-            # Respect flood wait
             until = _flood_until.get(account_id, 0)
             if until > time.time():
                 wait = until - time.time()
                 LOGGER.info(f"⏳ ({account_id}) waiting {wait:.0f}s flood cooldown")
                 await asyncio.sleep(wait)
             await _send_one_reaction(client, chat_id, msg_id, account_id)
-            await asyncio.sleep(_REACT_INTERVAL)
+            pace = float(reaction_db.get_settings_sync().get("pace_seconds", _REACT_INTERVAL) or _REACT_INTERVAL)
+            await asyncio.sleep(max(0.2, pace))
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -383,19 +431,24 @@ async def register_userbot_handlers(client: Client, account_id: str):
 
         # ── REACT MODE ────────────────────────────────────────────────────
         if action_mode in ("react", "both") and not is_self:
-            # Only react to messages sent within the last 2 minutes (skip backlog on restart)
-            msg_date = getattr(message, "date", None)
-            age = 0.0
-            if msg_date is not None:
-                try:
-                    ts = msg_date.timestamp() if hasattr(msg_date, "timestamp") else float(msg_date)
-                    age = time.time() - ts
-                except Exception:
-                    pass
-            if age <= 120.0:
-                _enqueue_reaction(c, account_id, message.chat.id, message.id)
+            reaction_db.record_stat("processed", account_id, message.chat.id)
+            if not reaction_db.is_group_allowed_sync(message.chat.id):
+                reaction_db.record_stat("skipped", account_id, message.chat.id, reason="unapproved_or_paused")
             else:
-                LOGGER.debug(f"({account_id}) skipping stale msg age={age:.0f}s in {message.chat.id}")
+                # Only react to messages sent within the last 2 minutes (skip backlog on restart)
+                msg_date = getattr(message, "date", None)
+                age = 0.0
+                if msg_date is not None:
+                    try:
+                        ts = msg_date.timestamp() if hasattr(msg_date, "timestamp") else float(msg_date)
+                        age = time.time() - ts
+                    except Exception:
+                        pass
+                if age <= 120.0:
+                    _enqueue_reaction(c, account_id, message.chat.id, message.id)
+                else:
+                    reaction_db.record_stat("skipped", account_id, message.chat.id, reason="stale")
+                    LOGGER.debug(f"({account_id}) skipping stale msg age={age:.0f}s in {message.chat.id}")
 
         # ── CHAT MODE ────────────────────────────────────────────────────
         if action_mode == "react":
