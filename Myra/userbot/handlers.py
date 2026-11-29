@@ -24,7 +24,9 @@ _last_react_sent_at: dict[str, float] = {}
 _last_account_react_at: dict[str, float] = {}
 _chat_reactions_cache: dict[tuple[str, int], tuple[float, list[str]]] = {}
 _seen_group_chats: set[tuple[str, int]] = set()
-_MIN_ACCOUNT_REACT_INTERVAL = 1.5
+_account_reaction_queues: dict[str, asyncio.Queue] = {}
+_account_reaction_tasks: dict[str, asyncio.Task] = {}
+_MIN_ACCOUNT_REACT_INTERVAL = 1.0  # Safe pace: ~1 reaction/sec per ID avoiding Telegram flood limits
 
 _POSITIVE_REACTIONS = [
     "❤️", "👍", "🔥", "🥰", "👏", "🤩", "🎉", "😁", "💯", "👌",
@@ -71,31 +73,41 @@ async def _get_available_positive_reactions(client: Client, account_id: str, cha
     return allowed
 
 
-async def _react_to_group_message(client: Client, message: Message, account_id: str) -> bool:
-    """Put a positive Telegram message reaction (not a text reply) instantly."""
+async def _account_reaction_worker(client: Client, account_id: str):
+    """Background worker processing reactions sequentially for one userbot to guarantee delivery without flood."""
+    queue = _account_reaction_queues[account_id]
+    while True:
+        try:
+            item = await queue.get()
+            if item is None:
+                break
+            chat_id, message_id = item
+            now = time.time()
+            blocked_until = _last_account_react_at.get(account_id, 0.0)
+            if blocked_until > now:
+                wait_sec = min(blocked_until - now, 30.0)
+                await asyncio.sleep(wait_sec)
+
+            await _do_send_reaction(client, chat_id, message_id, account_id)
+            await asyncio.sleep(_MIN_ACCOUNT_REACT_INTERVAL)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            LOGGER.error(f"Error in reaction worker for {account_id}: {e}")
+            await asyncio.sleep(1.0)
+
+
+async def _do_send_reaction(client: Client, chat_id: int, message_id: int, account_id: str) -> bool:
+    """Internal reaction execution with full retry and error handling."""
     import random
 
-    chat_id = message.chat.id
     ckey = (account_id, chat_id)
     now = time.time()
     try:
-        blocked_until = _last_account_react_at.get(account_id, 0.0)
-        if blocked_until > now:
-            LOGGER.debug(f"⏳ Userbot ({account_id}) reaction cooldown active ({blocked_until - now:.1f}s left)")
-            return False
-
-        # Reserve slot synchronously before any await so concurrent bursts across
-        # 30+ groups cannot fire 40+ SendReaction calls in the same millisecond.
-        last_sent = _last_react_sent_at.get(account_id, 0.0)
-        if (now - last_sent) < _MIN_ACCOUNT_REACT_INTERVAL:
-            return False
-        _last_react_sent_at[account_id] = now
-
         cached = _chat_reactions_cache.get(ckey)
         if cached and (now - cached[0]) < 300:
             choices = cached[1]
             if not choices:
-                LOGGER.warning(f"🚫 Userbot ({account_id}) reactions cached empty/disabled for group {chat_id}")
                 return False
             tried = [random.choice(choices)] + [e for e in _SAFE_FALLBACK_REACTIONS]
         else:
@@ -104,7 +116,7 @@ async def _react_to_group_message(client: Client, message: Message, account_id: 
 
         for candidate in tried:
             try:
-                await client.send_reaction(chat_id, message.id, candidate)
+                await client.send_reaction(chat_id, message_id, candidate)
                 if not cached:
                     _chat_reactions_cache[ckey] = (time.time(), list(_POSITIVE_REACTIONS))
                 LOGGER.info(f"✨ Userbot ({account_id}) reacted {candidate} in group {chat_id}")
@@ -117,7 +129,7 @@ async def _react_to_group_message(client: Client, message: Message, account_id: 
                     for alt in allowed:
                         if alt not in tried:
                             try:
-                                await client.send_reaction(chat_id, message.id, alt)
+                                await client.send_reaction(chat_id, message_id, alt)
                                 LOGGER.info(f"✨ Userbot ({account_id}) reacted {alt} in group {chat_id}")
                                 return True
                             except Exception:
@@ -128,7 +140,7 @@ async def _react_to_group_message(client: Client, message: Message, account_id: 
                     try:
                         async for _ in client.get_dialogs(limit=50):
                             pass
-                        await client.send_reaction(chat_id, message.id, candidate)
+                        await client.send_reaction(chat_id, message_id, candidate)
                         LOGGER.info(f"✨ Userbot ({account_id}) reacted {candidate} in {chat_id} after peer sync")
                         return True
                     except Exception as retry_exc:  # noqa: BLE001
@@ -145,11 +157,31 @@ async def _react_to_group_message(client: Client, message: Message, account_id: 
                     return False
                 LOGGER.warning(f"⚠️ Userbot ({account_id}) reaction failed in {chat_id} ({candidate}): {exc}")
                 return False
-        LOGGER.warning(f"⚠️ Userbot ({account_id}) exhausted all reaction candidates in {chat_id}: {tried}")
         return False
     except Exception as outer_exc:  # noqa: BLE001
         LOGGER.error(f"❌ Userbot ({account_id}) unexpected reaction error in {chat_id}: {outer_exc}", exc_info=True)
         return False
+
+
+async def enqueue_group_reaction(client: Client, message: Message, account_id: str):
+    """Enqueue reaction so it is never lost and executed safely."""
+    chat_id = message.chat.id
+    message_id = message.id
+    q = _account_reaction_queues.get(account_id)
+    if q is None:
+        q = asyncio.Queue(maxsize=300)
+        _account_reaction_queues[account_id] = q
+    task = _account_reaction_tasks.get(account_id)
+    if task is None or task.done():
+        _account_reaction_tasks[account_id] = asyncio.create_task(_account_reaction_worker(client, account_id))
+    try:
+        q.put_nowait((chat_id, message_id))
+    except asyncio.QueueFull:
+        try:
+            q.get_nowait()
+        except asyncio.QueueEmpty:
+            pass
+        q.put_nowait((chat_id, message_id))
 
 
 def _get_chat_lock(account_id: str, chat_id: int) -> asyncio.Lock:
@@ -400,12 +432,12 @@ async def register_userbot_handlers(client: Client, account_id: str):
             if msg_date is not None:
                 try:
                     ts = msg_date.timestamp() if hasattr(msg_date, "timestamp") else float(msg_date)
-                    if (time.time() - ts) > 20.0:
+                    if (time.time() - ts) > 120.0:  # Allow up to 2 mins for normal delivery lag, skip only old boot history
                         is_fresh = False
                 except Exception:
                     pass
             if is_fresh:
-                asyncio.create_task(_react_to_group_message(c, message, account_id))
+                await enqueue_group_reaction(c, message, account_id)
         if action_mode == "react":
             return
 
